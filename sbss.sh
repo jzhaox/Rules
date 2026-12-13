@@ -8,7 +8,12 @@ SB_BIN="/usr/local/bin/sing-box"
 SB_DATA="/var/lib/sing-box"
 SYSCTL_FILE="/etc/sysctl.d/99-ss-tfo.conf"
 CWND_FILE="/etc/local.d/initcwnd.start"
+CWND_SCRIPT="/usr/local/bin/sbss-initcwnd.sh"
+CWND_UNIT="/etc/systemd/system/sbss-initcwnd.service"
 IN_TAG="ss-in"
+HY2_TAG="hy2-in"
+HY2_CERT="/etc/sing-box/hy2.crt"
+HY2_KEY="/etc/sing-box/hy2.key"
 IN_METHOD="2022-blake3-aes-128-gcm"
 WARP_TAG="warp"
 WARP_PEER="162.159.192.1"
@@ -148,7 +153,7 @@ pick_target() {
   [ -n "$ss_tag" ] && opts+=("$ss_tag")
   has_warp && opts+=("$WARP_TAG")
   if [ "${#opts[@]}" -eq 0 ]; then
-    echo "错误: 还没有任何分流出口，请先执行选项 3（SS）或 4（WARP）。"
+    echo "错误: 还没有任何分流出口，请先执行选项 4（SS）或 5（WARP）。"
     return 1
   fi
   if [ "${#opts[@]}" -eq 1 ]; then
@@ -260,17 +265,37 @@ EOF
   done <"$SYSCTL_FILE"
   command -v rc-update >/dev/null 2>&1 && rc-update add sysctl boot >/dev/null 2>&1
 
-  if command -v rc-update >/dev/null 2>&1; then
-    mkdir -p /etc/local.d
-    cat >"$CWND_FILE" <<'EOF'
+  # initcwnd 32：Alpine 用 local.d，Debian 用 systemd oneshot，开机自动生效
+  cat >"$CWND_SCRIPT" <<'EOF'
 #!/bin/sh
 R=$(ip route show default | head -n1 | sed 's/ initcwnd [0-9]*//;s/ initrwnd [0-9]*//')
 [ -n "$R" ] && ip route change $R initcwnd 32 initrwnd 32
+exit 0
 EOF
+  chmod +x "$CWND_SCRIPT"
+  if command -v rc-update >/dev/null 2>&1; then
+    mkdir -p /etc/local.d
+    printf '#!/bin/sh\n%s\n' "$CWND_SCRIPT" >"$CWND_FILE"
     chmod +x "$CWND_FILE"
     rc-update add local default >/dev/null 2>&1
-    sh "$CWND_FILE" 2>/dev/null || echo "  [跳过] initcwnd 设置失败"
+  elif command -v systemctl >/dev/null 2>&1; then
+    cat >"$CWND_UNIT" <<EOF
+[Unit]
+Description=sbss initcwnd
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=$CWND_SCRIPT
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable sbss-initcwnd >/dev/null 2>&1
   fi
+  "$CWND_SCRIPT" 2>/dev/null
+  ip route show default | head -n1 | grep -q 'initcwnd 32' || echo "  [跳过] initcwnd 设置失败"
 }
 
 # 1. 安装 / 重装 SS2022-TFO 入站（保留 SS / WARP 出口和分流规则）
@@ -321,7 +346,7 @@ install_ss_inbound() {
       outbounds: [ { type: "direct", tag: "direct" } ],
       route: {
         default_domain_resolver: "local",
-        rules: [ { inbound: [$tag], port: [80, 443], action: "sniff" } ],
+        rules: [ { port: [80, 443], action: "sniff" } ],
         rule_set: [],
         final: "direct"
       },
@@ -337,6 +362,7 @@ install_ss_inbound() {
       [($o.endpoints // [])[] | select(.tag == $warp)] as $eps |
       (($ss | map(.tag)) + ($eps | map(.tag))) as $keep |
       $base
+      | .inbounds += [($o.inbounds // [])[] | select(.type == "hysteria2")]
       | .outbounds += $ss
       | (if ($eps | length) > 0 then .endpoints = $eps else . end)
       | .route.rules += [($o.route.rules // [])[] | select(.outbound != null and (.outbound as $t | $keep | index($t)))]
@@ -349,6 +375,84 @@ install_ss_inbound() {
 
   tune_kernel
   write_service
+  apply_and_restart "$tmp_file" || return 1
+  echo ""
+  show_node
+}
+
+has_hy2() {
+  jq -e --arg t "$HY2_TAG" '(.inbounds // []) | any(.tag == $t)' "$CONFIG" >/dev/null 2>&1
+}
+
+# 2. Hysteria2 入站：开启 / 关闭（同一个 sing-box 进程，不额外占内存）
+hy2_menu() {
+  require_config || return 1
+  local choice port def_port ss_port pw tmp_file
+  if has_hy2; then
+    echo "Hysteria2 入站已开启。"
+    echo "  1. 关闭 Hysteria2 入站"
+    echo "  0. 返回"
+    read -rp "请选择: " choice
+    [ "$choice" = "1" ] || return
+    tmp_file="$(mktemp)"
+    jq --arg t "$HY2_TAG" '.inbounds = [(.inbounds // [])[] | select(.tag != $t)]' "$CONFIG" >"$tmp_file" ||
+      { rm -f "$tmp_file"; echo "jq 处理失败"; return 1; }
+    rm -f "$HY2_CERT" "$HY2_KEY"
+    echo "已关闭 Hysteria2 入站。"
+    apply_and_restart "$tmp_file"
+    return
+  fi
+
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "正在安装 openssl（生成小体积 ECDSA 证书）..."
+    if command -v apk >/dev/null 2>&1; then
+      apk add --no-cache openssl >/dev/null
+    elif command -v apt-get >/dev/null 2>&1; then
+      apt-get install -y -qq openssl >/dev/null
+    fi
+    command -v openssl >/dev/null 2>&1 || { echo "错误: openssl 安装失败"; return 1; }
+  fi
+
+  ss_port="$(jq -r --arg t "$IN_TAG" '(.inbounds // [])[] | select(.tag == $t) | .listen_port' "$CONFIG")"
+  def_port="$(((RANDOM % 20000) + 40000))"
+  [ "$def_port" = "$ss_port" ] && def_port=$((def_port + 1))
+  read -rp "Hysteria2 UDP 端口 [回车默认 ${def_port}]: " port
+  port="$(trim "$port")"
+  [ -z "$port" ] && port="$def_port"
+  if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    echo "错误: 端口无效"
+    return 1
+  fi
+  if [ "$port" = "$ss_port" ]; then
+    echo "错误: 不能和 SS 入站同端口（SS 也占用 UDP）"
+    return 1
+  fi
+  pw="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+
+  # ECDSA P-256 + 极短 CN：握手包最小，保证 QUIC 握手 1 RTT 完成
+  mkdir -p "$(dirname "$HY2_CERT")"
+  if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$HY2_KEY" -out "$HY2_CERT" -days 3650 -subj "/CN=a" >/dev/null 2>&1; then
+    echo "错误: 证书生成失败"
+    return 1
+  fi
+  chmod 600 "$HY2_KEY"
+
+  tmp_file="$(mktemp)"
+  jq --arg t "$HY2_TAG" --argjson port "$port" --arg pw "$pw" --arg crt "$HY2_CERT" --arg key "$HY2_KEY" '
+    .inbounds = ([(.inbounds // [])[] | select(.tag != $t)] + [{
+      type: "hysteria2",
+      tag: $t,
+      listen: "0.0.0.0",
+      listen_port: $port,
+      users: [ { password: $pw } ],
+      tls: { enabled: true, alpn: ["h3"], certificate_path: $crt, key_path: $key },
+      idle_timeout: "120s"
+    }]) |
+    .route.rules = [(.route.rules // [])[] | if .action == "sniff" then del(.inbound) else . end]
+  ' "$CONFIG" >"$tmp_file" || { rm -f "$tmp_file"; echo "jq 处理失败"; return 1; }
+
+  echo "已开启 Hysteria2 入站（UDP ${port}）。"
   apply_and_restart "$tmp_file" || return 1
   echo ""
   show_node
@@ -368,7 +472,7 @@ ss_uri() {
   printf 'ss://%s@%s:%s#%s' "$ui" "$host" "$port" "$(urlencode "$tag")"
 }
 
-# 2. 输出入站节点（QX + ss://）
+# 3. 输出入站节点（QX / 链接）
 show_node() {
   require_config || return 1
   local port pw ip
@@ -387,6 +491,17 @@ show_node() {
   echo "[ss:// 链接]（其他客户端需手动开启 TFO）"
   ss_uri "$IN_METHOD" "$pw" "$ip" "$port" "ss2022-tfo"
   echo ""
+  if has_hy2; then
+    local hport hpw
+    hport="$(jq -r --arg t "$HY2_TAG" '.inbounds[] | select(.tag == $t) | .listen_port' "$CONFIG")"
+    hpw="$(jq -r --arg t "$HY2_TAG" '.inbounds[] | select(.tag == $t) | .users[0].password' "$CONFIG")"
+    echo ""
+    echo "[Quantumult X - Hysteria2]（晚高峰丢包大可追加 download-bandwidth=实际下行Mbps 切到 Brutal）"
+    echo "hysteria2=${ip}:${hport}, password=${hpw}, tls-verification=false, udp-relay=true, tag=hy2"
+    echo ""
+    echo "[hysteria2:// 链接]"
+    echo "hysteria2://${hpw}@${ip}:${hport}?insecure=1&sni=a#hy2"
+  fi
   echo ""
   echo "[服务端 TFO 计数] Passive 增长 = 客户端 TFO 生效"
   tfo_stats
@@ -449,7 +564,7 @@ parse_qx_ss() {
   done
 }
 
-# 3. 更换 SS 分流出口（支持 QX shadowsocks= 和 ss://）
+# 4. 更换 SS 分流出口（支持 QX shadowsocks= 和 ss://）
 update_ss_outbound() {
   require_config || return 1
   echo "请粘贴 SS 出口（Quantumult X 的 shadowsocks= 格式，或 ss:// 链接）:"
@@ -547,7 +662,7 @@ warp_register() {
   }
 }
 
-# 4. WARP 出口：开启 / 重新注册 / 关闭
+# 5. WARP 出口：开启 / 重新注册 / 关闭
 warp_menu() {
   require_config || return 1
   local choice acct tmp_file
@@ -606,7 +721,7 @@ warp_menu() {
     .endpoints = ([(.endpoints // [])[] | select(.tag != $t)] + [$ep])
   ' "$CONFIG" >"$tmp_file" || { rm -f "$tmp_file"; echo "jq 处理失败"; return 1; }
 
-  echo "已开启 WARP 出口。用选项 5 / 7 选择哪些 geosite 和域名走 WARP。"
+  echo "已开启 WARP 出口。用选项 6 / 8 选择哪些 geosite 和域名走 WARP。"
   apply_and_restart "$tmp_file"
 }
 
@@ -681,7 +796,7 @@ append_geosites_to_file() {
   ' "$src_file" >"$dst_file"
 }
 
-# 5. 追加 Geosite 分流
+# 6. 追加 Geosite 分流
 add_geosites() {
   require_config || return 1
   pick_target || return 1
@@ -700,7 +815,7 @@ add_geosites() {
   apply_and_restart "$tmp_file"
 }
 
-# 6. 重置 Geosite 分流
+# 7. 重置 Geosite 分流
 reset_geosites() {
   require_config || return 1
   pick_target || return 1
@@ -784,7 +899,7 @@ append_domain_suffix_to_file() {
   ' "$src_file" >"$dst_file"
 }
 
-# 7. 追加 Domain Suffix 分流
+# 8. 追加 Domain Suffix 分流
 add_domain_suffix() {
   require_config || return 1
   pick_target || return 1
@@ -803,7 +918,7 @@ add_domain_suffix() {
   apply_and_restart "$tmp_file"
 }
 
-# 8. 重置 Domain Suffix 分流
+# 9. 重置 Domain Suffix 分流
 reset_domain_suffix() {
   require_config || return 1
   pick_target || return 1
@@ -853,7 +968,7 @@ print_rules_of() {
   echo "  Domain Suffix : ${ds:-"(空)"}"
 }
 
-# 9. 查看状态
+# 10. 查看状态
 view_status() {
   require_config || return 1
   local ss_tag
@@ -862,7 +977,9 @@ view_status() {
   echo "========================================"
   echo "[入站]"
   jq -r --arg t "$IN_TAG" '(.inbounds // [])[] | select(.tag == $t) |
-    "  端口 \(.listen_port)  \(.method)  TFO: \(.tcp_fast_open // false)"' "$CONFIG"
+    "  SS2022     端口 \(.listen_port)  \(.method)  TFO: \(.tcp_fast_open // false)"' "$CONFIG"
+  jq -r --arg t "$HY2_TAG" '(.inbounds // [])[] | select(.tag == $t) |
+    "  Hysteria2  端口 \(.listen_port)/udp"' "$CONFIG"
 
   echo ""
   echo "[SS 出口]"
@@ -898,13 +1015,13 @@ view_status() {
 
 # ================================================================ 维护
 
-# 10. 更新 sing-box 内核
+# 11. 更新 sing-box 内核
 update_core() {
   install_singbox_bin || return 1
   [ -f "$CONFIG" ] && restart_service
 }
 
-# 11. 卸载（不动防火墙）
+# 12. 卸载（不动防火墙）
 uninstall_all() {
   read -rp "确认卸载 sing-box、配置、WARP 账户和内核优化？[y/N]: " yn
   [[ "$yn" =~ ^[yY]$ ]] || { echo "已取消。"; return; }
@@ -917,7 +1034,8 @@ uninstall_all() {
     rm -f /etc/systemd/system/sing-box.service
     systemctl daemon-reload
   fi
-  rm -f "$SB_BIN" "$SYSCTL_FILE" "$CWND_FILE"
+  command -v systemctl >/dev/null 2>&1 && systemctl disable sbss-initcwnd >/dev/null 2>&1
+  rm -f "$SB_BIN" "$SYSCTL_FILE" "$CWND_FILE" "$CWND_SCRIPT" "$CWND_UNIT"
   rm -rf /etc/sing-box "$SB_DATA"
   sysctl -w net.ipv4.tcp_fastopen=1 >/dev/null 2>&1
   sysctl -w net.ipv4.tcp_slow_start_after_idle=1 >/dev/null 2>&1
@@ -938,34 +1056,36 @@ main() {
     echo "   sing-box SS2022-TFO + 分流管理脚本"
     echo "========================================"
     echo " 1. 安装 / 重装 SS2022-TFO 入站（保留出口和分流）"
-    echo " 2. 查看节点（QX / ss://）+ TFO 计数"
+    echo " 2. Hysteria2 入站（开启 / 关闭）"
+    echo " 3. 查看节点（QX / 链接）+ TFO 计数"
     echo "---------------- 分流出口 ----------------"
-    echo " 3. 更换 SS 出口（粘贴 QX shadowsocks= 或 ss://）"
-    echo " 4. WARP 出口（开启 / 重新注册 / 关闭）"
+    echo " 4. 更换 SS 出口（粘贴 QX shadowsocks= 或 ss://）"
+    echo " 5. WARP 出口（开启 / 重新注册 / 关闭）"
     echo "---------------- 分流规则 ----------------"
-    echo " 5. 追加 Geosite（选择走 SS 或 WARP）"
-    echo " 6. 重置 Geosite（空格/回车直接清空）"
-    echo " 7. 追加 Domain Suffix（选择走 SS 或 WARP）"
-    echo " 8. 重置 Domain Suffix（空格/回车直接清空）"
-    echo " 9. 查看入站 / 出口 / 分流规则"
+    echo " 6. 追加 Geosite（选择走 SS 或 WARP）"
+    echo " 7. 重置 Geosite（空格/回车直接清空）"
+    echo " 8. 追加 Domain Suffix（选择走 SS 或 WARP）"
+    echo " 9. 重置 Domain Suffix（空格/回车直接清空）"
+    echo "10. 查看入站 / 出口 / 分流规则"
     echo "------------------------------------------"
-    echo "10. 更新 sing-box 内核"
-    echo "11. 卸载"
+    echo "11. 更新 sing-box 内核"
+    echo "12. 卸载"
     echo " 0. 退出"
     echo "------------------------------------------"
-    read -rp "请选择 [0-11]: " choice
+    read -rp "请选择 [0-12]: " choice
     case "$choice" in
       1) install_ss_inbound ;;
-      2) show_node ;;
-      3) update_ss_outbound ;;
-      4) warp_menu ;;
-      5) add_geosites ;;
-      6) reset_geosites ;;
-      7) add_domain_suffix ;;
-      8) reset_domain_suffix ;;
-      9) view_status ;;
-      10) update_core ;;
-      11) uninstall_all ;;
+      2) hy2_menu ;;
+      3) show_node ;;
+      4) update_ss_outbound ;;
+      5) warp_menu ;;
+      6) add_geosites ;;
+      7) reset_geosites ;;
+      8) add_domain_suffix ;;
+      9) reset_domain_suffix ;;
+      10) view_status ;;
+      11) update_core ;;
+      12) uninstall_all ;;
       0) exit 0 ;;
       *) echo "无效选项" ;;
     esac
