@@ -62,6 +62,18 @@ sb_path() {
   printf '%s' "$p"
 }
 
+# sing-box 存在且能正常运行
+sb_ok() {
+  local p
+  p="$(sb_path)"
+  [ -n "$p" ] && "$p" version >/dev/null 2>&1
+}
+
+# Alpine 等 musl 系统需要 -musl 版本（默认版本依赖 glibc 动态加载器）
+is_musl() {
+  ls /lib/ld-musl-* >/dev/null 2>&1 || ldd --version 2>&1 | grep -qi musl
+}
+
 trim() {
   local s="${1//$'\r'/}"
   s="${s//　/ }"
@@ -189,6 +201,7 @@ get_arch() {
 install_singbox_bin() {
   local arch ver tmp
   arch="$(get_arch)" || { echo "错误: 不支持的架构 $(uname -m)"; return 1; }
+  is_musl && arch="${arch}-musl"
   ver="$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/SagerNet/sing-box/releases/latest | sed 's#.*/v##')"
   [ -n "$ver" ] || { echo "错误: 获取 sing-box 版本失败"; return 1; }
   echo "正在下载 sing-box v${ver} (${arch})..."
@@ -200,6 +213,11 @@ install_singbox_bin() {
   fi
   install -m 755 "$tmp"/sing-box-*/sing-box "$SB_BIN"
   rm -rf "$tmp"
+  if ! "$SB_BIN" version >/dev/null 2>&1; then
+    echo "错误: sing-box 无法运行："
+    "$SB_BIN" version
+    return 1
+  fi
   echo "已安装: $("$SB_BIN" version | head -n1)"
 }
 
@@ -300,7 +318,7 @@ EOF
 
 # 1. 安装 / 重装 SS2022-TFO 入站（保留 SS / WARP 出口和分流规则）
 install_ss_inbound() {
-  if [ -n "$(sb_path)" ]; then
+  if sb_ok; then
     echo "已检测到 sing-box: $("$(sb_path)" version | head -n1)"
   else
     install_singbox_bin || return 1
