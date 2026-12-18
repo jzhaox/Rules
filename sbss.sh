@@ -5,6 +5,8 @@ CONFIG="/etc/sing-box/config.json"
 BACKUP="/etc/sing-box/config.json.bak"
 WARP_ACCOUNT="/etc/sing-box/warp.json"
 SB_BIN="/usr/local/bin/sing-box"
+SELF_BIN="/usr/local/bin/sbss"
+SCRIPT_URL=""
 SB_DATA="/var/lib/sing-box"
 SYSCTL_FILE="/etc/sysctl.d/99-ss-tfo.conf"
 CWND_FILE="/etc/local.d/initcwnd.start"
@@ -45,6 +47,24 @@ ensure_deps() {
   else
     echo "错误: 请手动安装:$need"
     exit 1
+  fi
+}
+
+install_shortcut() {
+  local src="${BASH_SOURCE[0]:-}" tmp
+  mkdir -p "$(dirname "$SELF_BIN")"
+  if [ -f "$src" ]; then
+    [ "$src" -ef "$SELF_BIN" ] && return 0
+    cmp -s "$src" "$SELF_BIN" 2>/dev/null && return 0
+    install -m 755 "$src" "$SELF_BIN"
+    echo "已安装快捷命令: sbss（以后直接输入 sbss 进入菜单）"
+  elif [ -n "$SCRIPT_URL" ] && [ ! -x "$SELF_BIN" ]; then
+    tmp="$(mktemp)"
+    if curl -fsSL "$SCRIPT_URL" -o "$tmp" && head -n1 "$tmp" | grep -q '^#!'; then
+      install -m 755 "$tmp" "$SELF_BIN"
+      echo "已安装快捷命令: sbss（以后直接输入 sbss 进入菜单）"
+    fi
+    rm -f "$tmp"
   fi
 }
 
@@ -1053,7 +1073,7 @@ uninstall_all() {
     systemctl daemon-reload
   fi
   command -v systemctl >/dev/null 2>&1 && systemctl disable sbss-initcwnd >/dev/null 2>&1
-  rm -f "$SB_BIN" "$SYSCTL_FILE" "$CWND_FILE" "$CWND_SCRIPT" "$CWND_UNIT"
+  rm -f "$SB_BIN" "$SELF_BIN" "$SYSCTL_FILE" "$CWND_FILE" "$CWND_SCRIPT" "$CWND_UNIT"
   rm -rf /etc/sing-box "$SB_DATA"
   sysctl -w net.ipv4.tcp_fastopen=1 >/dev/null 2>&1
   sysctl -w net.ipv4.tcp_slow_start_after_idle=1 >/dev/null 2>&1
@@ -1068,6 +1088,7 @@ uninstall_all() {
 
 main() {
   ensure_deps
+  install_shortcut
   while true; do
     echo ""
     echo "========================================"
