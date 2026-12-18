@@ -6,7 +6,7 @@ BACKUP="/etc/sing-box/config.json.bak"
 WARP_ACCOUNT="/etc/sing-box/warp.json"
 SB_BIN="/usr/local/bin/sing-box"
 SELF_BIN="/usr/local/bin/sbss"
-SCRIPT_URL=""
+SCRIPT_URL="https://raw.githubusercontent.com/jzhaox/Rules/refs/heads/main/sbss.sh"
 SB_DATA="/var/lib/sing-box"
 SYSCTL_FILE="/etc/sysctl.d/99-ss-tfo.conf"
 CWND_FILE="/etc/local.d/initcwnd.start"
@@ -58,11 +58,13 @@ install_shortcut() {
     cmp -s "$src" "$SELF_BIN" 2>/dev/null && return 0
     install -m 755 "$src" "$SELF_BIN"
     echo "已安装快捷命令: sbss（以后直接输入 sbss 进入菜单）"
-  elif [ -n "$SCRIPT_URL" ] && [ ! -x "$SELF_BIN" ]; then
+  elif [ -n "$SCRIPT_URL" ]; then
     tmp="$(mktemp)"
     if curl -fsSL "$SCRIPT_URL" -o "$tmp" && head -n1 "$tmp" | grep -q '^#!'; then
-      install -m 755 "$tmp" "$SELF_BIN"
-      echo "已安装快捷命令: sbss（以后直接输入 sbss 进入菜单）"
+      if ! cmp -s "$tmp" "$SELF_BIN" 2>/dev/null; then
+        install -m 755 "$tmp" "$SELF_BIN"
+        echo "已安装快捷命令: sbss（以后直接输入 sbss 进入菜单）"
+      fi
     fi
     rm -f "$tmp"
   fi
