@@ -23,7 +23,7 @@ itdog_main() {
   "$py" -u - "$@" <<'ITDOG_PY'
 #!/usr/bin/env python3
 """在自己的 VPS 上运行。通过 ITDOG 轮测北上广三网去程。
-python3 itdog.py [本机公网IPv4]  或 python3 itdog.py --read 已保存的报告.json
+bash itdog.sh [本机公网IPv4] [--manual] [--one] 或 bash itdog.sh --read 报告.json
 """
 import argparse, ipaddress, json, os, re, sys, time
 from pathlib import Path
@@ -101,9 +101,160 @@ def select_node(p,name,strict):
         raise ValueError("节点选择未生效")
     return label.split()[0]
 
+from urllib.parse import urlsplit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import secrets, threading, queue, base64
+
+# No browser debugging port. Only the visible ITDOG verification widget is shared.
+VIEW = b"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>ITDOG | Manual verification</title>
+<style>body{background:#142030;color:white;text-align:center;font:17px system-ui;margin:7vh 12px}img{max-width:100%;cursor:crosshair}p{color:#a6dfdf}</style>
+<h2>ITDOG</h2><p id=msg></p><img hidden alt="ITDOG">
+<script>
+const image=document.querySelector('img'),msg=document.querySelector('p');
+let frame='',busy=false,tries=0;
+async function poll(){
+ if(!busy)try{
+  const res=await fetch('view',{cache:'no-store'}), data=await res.json();
+  tries=0; msg.textContent=data.text;
+  if(frame!==data.id){frame=data.id;image.hidden=!frame;if(frame)image.src='data:image/png;base64,'+data.png}
+ }catch(e){if(++tries>2){image.hidden=true;frame='';msg.textContent='Connection closed. Check SSH.'}}
+ setTimeout(poll,650)
+}
+image.onclick=async e=>{
+ if(busy||!frame)return;
+ const b=image.getBoundingClientRect();busy=true;
+ try{await fetch('click',{method:'POST',body:JSON.stringify([frame,(e.clientX-b.left)/b.width,(e.clientY-b.top)/b.height])})}
+ finally{busy=false}
+};poll()
+</script>"""
+
+class Manual:
+    def __init__(self,port):
+        host=f'127.0.0.1:{port}'
+        prefix='/'+secrets.token_urlsafe(24)+'/'
+        self.url='http://'+host+prefix
+        self.clicks=queue.Queue(1)
+        self.reset()
+        state=self
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*a): pass
+            def reply(self,code,kind='text/plain',body=b''):
+                self.send_response(code)
+                self.send_header('Content-Type',kind)
+                self.send_header('Content-Length',str(len(body)))
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Referrer-Policy','no-referrer')
+                self.send_header('X-Frame-Options','DENY')
+                self.end_headers()
+                if body:self.wfile.write(body)
+            def do_GET(self):
+                if self.headers.get('Host')!=host:return self.reply(403)
+                if self.path==prefix:return self.reply(200,'text/html',VIEW)
+                if self.path==prefix+'view':
+                    return self.reply(200,'application/json',json.dumps(state.view).encode())
+                self.reply(404)
+            def do_POST(self):
+                if (self.path!=prefix+'click' or self.headers.get('Host')!=host or
+                    self.headers.get('Origin')!='http://'+host):return self.reply(403)
+                try:
+                    n=int(self.headers.get('Content-Length','0'))
+                    if not 0<n<=256:return self.reply(400)
+                    key,x,y=json.loads(self.rfile.read(n))
+                    if not key or key!=state.view['id'] or not (0<=x<1 and 0<=y<1):return self.reply(409)
+                    state.clicks.put_nowait((key,x,y))
+                except (TypeError,ValueError,queue.Full):return self.reply(400)
+                self.reply(204)
+        self.server=ThreadingHTTPServer(('127.0.0.1',port),Handler)
+        threading.Thread(target=self.server.serve_forever,daemon=True).start()
+    def reset(self):
+        self.view={'id':'','text':'等待 ITDOG 验证提示，线路测试进度请看 SSH 终端。'}
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+    def wait(self,p,d):
+        print('  请在 Mac 浏览器中打开下方临时地址，按 ITDOG 原图提示手动点选，保留页面即可。')
+        print('  '+self.url,flush=True)
+        box=p.locator('#clicaptcha-container').first
+        end=time.monotonic()+180
+        try:
+            while time.monotonic()<end:
+                if not box.is_visible():
+                    print('  验证窗口已关闭，等待 ITDOG 返回路由。',flush=True)
+                    return
+                if urlsplit(p.url).hostname!='www.itdog.cn':break
+                if box.locator('.clicaptcha-cooldown-text:visible').count():
+                    stop(d,'验证码冷却',box.inner_text())
+                try:
+                    png=base64.b64encode(box.screenshot(timeout=2000)).decode()
+                except Exception:
+                    if not box.is_visible():return
+                    raise
+                if png!=self.view.get('png'):
+                    self.view={'id':secrets.token_hex(8),'png':png,'text':'请按图中提示手动点击，每次点击后等画面更新。'}
+                try:key,x,y=self.clicks.get(timeout=.35)
+                except queue.Empty:continue
+                if key!=self.view['id'] or not box.is_visible():continue
+                size=box.bounding_box()
+                if not size:continue
+                # Forward only a user's click on the visible image or refresh button.
+                pt=(size['x']+size['width']*x,size['y']+size['height']*y)
+                valid=box.evaluate("""(b,[x,y])=>{const e=document.elementFromPoint(x,y);
+                    return !!(e && b.contains(e) && e.closest('img.clicaptcha-img,button.clicaptcha-refresh-btn'))}""",pt)
+                if valid:
+                    p.mouse.click(*pt)
+                    p.wait_for_timeout(400)
+            stop(d,'人工验证未完成','等待上限 180 秒')
+        finally:self.reset()
+
+def clean(s):
+    return re.sub(r'[\x00-\x1f\x7f-\x9f]+',' ',s).strip()[:120]
+
+def stop(d,kind,msg):
+    d['status']=kind+' | '+clean(msg)
+    raise PermissionError(d['status'])
+
+def watch(p,d):
+    def on_response(r):
+        if urlsplit(r.url).hostname not in ('www.itdog.cn','itdog.cn'):return
+        if r.request.resource_type not in ('document','xhr','fetch'):return
+        if r.status in (401,403,429) or r.status>=500:
+            d['http']=r.status
+            t=r.headers.get('retry-after','')
+            if t.isdigit():d['retry_seconds']=t
+    p.on('response',on_response)
+
+def diagnose(p,d,args):
+    status=d.get('http')
+    if status==429:
+        stop(d,'HTTP 429 限流','请等 '+d['retry_seconds']+' 秒后重试' if 'retry_seconds' in d else '请先暂停测试')
+    box=p.locator('#clicaptcha-container:visible').first
+    if box.is_visible():
+        if box.locator('.clicaptcha-cooldown-text:visible').count():
+            stop(d,'验证码冷却',box.inner_text())
+        message=clean(box.inner_text()) or '出现点选窗口'
+        d['verification']='可见 #clicaptcha-container'
+        print('  检测到 ITDOG 点选验证码 |',message,flush=True)
+        if args.manual is None:stop(d,'点选验证码（需 --manual）',message)
+        args.manual.wait(p,d)
+        return True
+    if p.locator('.clicaptcha:visible, iframe[src*="captcha"]:visible').count():
+        stop(d,'其他验证窗口','请在 ITDOG 网站查看')
+    if status in (401,403):stop(d,f'HTTP {status}','ITDOG 拒绝访问，未发现点选弹窗')
+    alerts=p.locator('[role=alert]:visible, [role=dialog]:visible, .layui-layer-content:visible, .toast:visible, .swal2-popup:visible, .ant-message:visible, .el-message:visible, .alert-danger:visible').all_inner_texts()
+    for msg in alerts:
+        if re.search('过于频繁|请求频繁|次数已达上限|访问频率',msg):stop(d,'网站提示限流',msg)
+        if re.search('请先登录|登录后使用|需要登录',msg):stop(d,'要求登录',msg)
+        if re.search('验证码|人机验证|请完成验证',msg):stop(d,'网站要求验证',msg)
+        if msg.strip():d['notice']=clean(msg)
+    return False
+
+
 def measure(p,ip,name,args,d):
+    watch(p,d)
     p.goto(URL,wait_until='domcontentloaded',timeout=30000)
     p.wait_for_timeout(1100)
+    diagnose(p,d,args)
     p.locator('#host').fill(ip)
     label=select_node(p,name,args.strict)
     if not label:
@@ -116,9 +267,9 @@ def measure(p,ip,name,args,d):
     d['status']='超时，未获得匹配报告'
     while time.monotonic()<end:
         p.wait_for_timeout(1500)
-        if p.locator('#clicaptcha-container:visible, .clicaptcha:visible, iframe[src*="captcha"]:visible').count() or p.get_by_text(re.compile('请依次点击|请完成验证|操作过于频繁|请求过于频繁|请先登录后')).first.is_visible():
-            d['status']='需要验证或触发限流'
-            raise PermissionError(d['status'])
+        if diagnose(p,d,args):
+            end=time.monotonic()+args.timeout
+            continue
         data=p.evaluate("""() => Array.from(document.querySelectorAll('table.node_table'),t=>({
          heading:t.querySelector('.legacy-trace-summary')?.innerText||t.querySelector('thead')?.innerText||'',
          hops:Array.from(t.querySelectorAll('tbody tr'),r=>Array.from(r.cells,c=>c.textContent.trim()))
@@ -144,6 +295,8 @@ def display(name,d):
         if not path or x!=path[-1]:path.append(x)
     label=d.get('node',name)
     print(label,('（替代广州节点）' if name[:2] not in label else ''),classify(rows) if rows else '',d['status'],flush=True)
+    if d.get('http'):print("    网站 HTTP",d['http'])
+    if d.get('notice'):print("    网页提示",d['notice'])
     if path:print('    '+' → '.join(path),flush=True)
 
 def main():
@@ -151,6 +304,9 @@ def main():
     ap.add_argument('ip',nargs='?')
     ap.add_argument('--strict',action='store_true',help='仅测指定城市，不使用省内替代')
     ap.add_argument('--timeout',type=int,default=45,help='每节点等候秒数')
+    ap.add_argument('--manual',action='store_true',help='SSH 隧道内手动点选 ITDOG 验证码')
+    ap.add_argument('--port',type=int,default=18765,help='人工验证的回环端口')
+    ap.add_argument('--one',action='store_true',help='仅测试北京电信')
     ap.add_argument('--read',type=Path)
     args=ap.parse_args()
     if args.read:
@@ -164,12 +320,16 @@ def main():
     out=Path(f'itdog-{ip}-{time.time_ns()}.json')
     data={'target':ip,'reports':{}}
     print('ITDOG 国内三网 →',ip,'\n原始记录',out.resolve(),flush=True)
+    nodes=NODES[:1] if args.one else NODES
+    if args.manual and not 1024<=args.port<=65535:ap.error('端口应为 1024 到 65535')
     with sync_playwright() as pw:
         browser=pw.chromium.launch()
         context=browser.new_context(viewport={'width':1600,'height':950},locale='zh-CN')
+        args.manual=Manual(args.port) if args.manual else None
+        if args.manual:print('仅在 VPS 回环地址监听，出现验证码时请使用 SSH 隧道。')
         errors=0
-        for j,name in enumerate(NODES,1):
-            print(f'[{j}/9] {name}',flush=True)
+        for j,name in enumerate(nodes,1):
+            print(f'[{j}/{len(nodes)}] {name}',flush=True)
             p=context.new_page()
             p.set_default_timeout(8000)
             d=data['reports'][name]={}
@@ -187,11 +347,12 @@ def main():
                 out.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf8')
             errors=errors+1 if not d.get('hops') and d['status']!='无可用节点' else 0
             if stop or errors>=2:
-                print("因验证、限流或连续失败停止。请检查网站可用性。")
+                print("已停止，未重复提交。" if stop else "连续两次未取得报告，停止测试。")
                 break
+        if args.manual:args.manual.close()
         browser.close()
     print("AS 路径只代表可见跳，GIA/GT 为推测。* 无响应，? 无 ASN。")
-    return 0 if sum(d['status'].startswith('平均') for d in data['reports'].values())==9 else 2
+    return 0 if sum(d['status'].startswith('平均') for d in data['reports'].values())==len(nodes) else 2
 
 if __name__=='__main__':
     try:sys.exit(main())
