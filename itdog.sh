@@ -1,5 +1,116 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Uninstall mode must never trigger installation.
+if [[ $# -gt 0 ]] && [[ "$1" == "--uninstall" || "$1" == "--preview" ]]; then
+  if (( EUID != 0 )); then echo "请使用原安装账户 root。"; exit 1; fi
+  if [[ ! -d "$HOME/.local/share/itdog-route" ]]; then
+    echo "未找到 ITDOG 专用环境，不改动系统软件包。"; exit 0
+  fi
+  /usr/bin/python3 -I - "$1" <<'ITDOG_REMOVE'
+from pathlib import Path
+import datetime, gzip, json, os, re, shutil, subprocess, sys, zipfile
+home=Path.home()
+root=home/'.local/share/itdog-route'
+venv=root/'venv'
+ready=root/'ready-v1'
+cfg=venv/'pyvenv.cfg'
+if root.resolve()!=root or venv.is_symlink() or not cfg.is_file() or cfg.is_symlink():
+    sys.exit('安装路径异常，未执行清理。')
+created=cfg.stat().st_mtime
+done=ready.stat().st_mtime if ready.is_file() else created+900
+def during(t):
+    return created-1800 <= t <= done+120
+
+def history():
+    for f in Path('/var/log/apt').glob('history.log*'):
+        if not re.fullmatch(r'history\.log(?:\.\d+\.gz)?',f.name):continue
+        with (gzip.open if f.suffix=='.gz' else open)(f,'rt',errors='replace') as stream:
+            for entry in stream.read().split('Start-Date:')[1:]:
+                lines=entry.strip().splitlines()
+                if not lines:continue
+                try:t=datetime.datetime.strptime(lines[0].strip(),'%Y-%m-%d %H:%M:%S').timestamp()
+                except ValueError:continue
+                if not during(t):continue
+                fields=dict(line.split(': ',1) for line in lines[1:] if ': ' in line)
+                if 'End-Date' not in fields or 'Error' in fields:continue
+                cmd=fields.get('Commandline','').split()
+                if not cmd:continue
+                cmd[0]=os.path.basename(cmd[0])
+                basic=' '.join(cmd) in ('apt-get install -y python3 python3-venv ca-certificates',
+                        'apt-get install -y python3 python3-venv ca-certificates libatomic1')
+                browser=(cmd[:4]==['apt-get','install','-y','--no-install-recommends']
+                         and {'libnss3','libx11-6','fonts-liberation','libxrandr2'}<=set(cmd)
+                         and created-10<=t<=done)
+                if basic or browser:
+                    yield from re.findall(r'(?:^|, )([a-z0-9.+-]+:[a-z0-9-]+) \(([^,)]+)',fields.get('Install',''))
+
+def plan():
+    fmt='${Package}:${Architecture} ${Version} ${db:Status-Status}\\n'
+    records=subprocess.check_output(['dpkg-query','-W','-f='+fmt],text=True)
+    now={p:v for p,v,s in (line.split() for line in records.splitlines() if len(line.split())==3) if s=='installed'}
+    pkgs=sorted({p for p,v in history() if now.get(p)==v and p.split(':')[0]!='ca-certificates'})
+    if not pkgs:
+        print("没有从 APT 历史确认可移除的新增依赖，保留系统包。")
+        return []
+    cmd=['apt-get','-o','APT::Get::Assume-Yes=false','-o','APT::Get::AutomaticRemove=false','purge',*pkgs]
+    r=subprocess.run(cmd[:1]+['-s']+cmd[1:],env=dict(os.environ,LC_ALL='C'),text=True,stdout=subprocess.PIPE)
+    changed=set(re.findall(r'^(?:Remv|Purg) ([^ :\n]+)',r.stdout,re.M))
+    if r.returncode or changed!={p.split(':')[0] for p in pkgs} or re.search('^(Inst |Conf |WARNING:)',r.stdout,re.M):
+        print("APT 模拟发现冲突或额外软件包变动，跳过系统包卸载。")
+        return []
+    print("APT 可卸载的新增依赖（%d 个）"%len(pkgs),' '.join(p.split(':')[0] for p in pkgs))
+    return cmd
+
+def reports():
+    for folder in {home,Path.cwd()}:
+        for f in folder.glob('itdog-*.json'):
+            if f.is_symlink() or not f.is_file() or f.stat().st_size>10000000:continue
+            m=re.fullmatch(r'itdog-([0-9.]+)-\d{16,21}\.json',f.name)
+            if not m:continue
+            try:obj=json.loads(f.read_text())
+            except (ValueError,OSError):continue
+            if isinstance(obj,dict) and obj.get('target')==m[1] and isinstance(obj.get('reports'),dict):
+                yield f
+
+def wheels():
+    # Remove only pip wheel payloads matching the venv and installation window.
+    for folder in ('http-v2','http'):
+        yield from wheel_files(home/'.cache/pip'/folder)
+
+def wheel_files(cache):
+    if cache.resolve()!=cache:return
+    for f in cache.rglob('*.body' if cache.name=='http-v2' else '*'):
+        if f.is_symlink() or not f.is_file() or not during(f.stat().st_mtime):continue
+        try:
+            with zipfile.ZipFile(f) as z:
+                info=next((n for n in z.namelist() if re.fullmatch(r'(playwright|greenlet|pyee|typing_extensions)-[\w.+-]+\.dist-info/METADATA',n)),None)
+                if info and any(venv.glob('lib/python*/site-packages/'+info)):
+                    yield f
+                    meta=f.with_suffix('')
+                    if meta!=f and meta.is_file() and not meta.is_symlink() and during(meta.stat().st_mtime):yield meta
+        except (OSError,zipfile.BadZipFile):pass
+
+files=list(reports())+list(wheels())
+cmd=plan()
+print('ITDOG 虚拟环境',root,'，报告与 pip 缓存文件共',len(files),'个',flush=True)
+if sys.argv[1]=='--preview':sys.exit(0)
+if list(venv.glob('lib/python*/site-packages/playwright')):
+    subprocess.run([str(venv/'bin/python'),'-I','-m','playwright','uninstall'],check=True)
+for f in files:f.unlink()
+if ready.is_file():ready.unlink()
+shutil.rmtree(venv)
+try:root.rmdir()
+except OSError:print('保留专用目录内的其他文件。')
+print('ITDOG 专用环境清理完成。',flush=True)
+if cmd:
+    print('请核对 APT 清单，输入 y 继续卸载，输入 n 保留系统包。',flush=True)
+    with open('/dev/tty') as tty:
+        os.dup2(tty.fileno(),0)
+    os.execvp(cmd[0],cmd)
+ITDOG_REMOVE
+  exit 0
+fi
+
 # Debian / Ubuntu. Cache the virtual environment across runs.
 itdog_main() {
   local dir="$HOME/.local/share/itdog-route" py
