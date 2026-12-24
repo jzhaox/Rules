@@ -11,9 +11,11 @@ itdog_main() {
     fi
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
-    apt-get install -y python3 python3-venv ca-certificates
+    apt-get install -y python3 python3-venv ca-certificates libatomic1
     mkdir -p "$dir"
-    python3 -m venv "$dir/venv"
+    if [[ ! -x "$py" ]] || ! "$py" -m pip --version >/dev/null 2>&1; then
+      python3 -m venv "$dir/venv"
+    fi
     "$py" -m pip install 'playwright>=1.49,<2'
     "$py" -m playwright install --with-deps --only-shell chromium
     touch "$dir/ready-v1"
